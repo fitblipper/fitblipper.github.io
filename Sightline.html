@@ -1,0 +1,852 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>Sightline</title>
+<meta name="claude:search" content="A playable top-down stealth prototype with Monaco-style line of sight and dynamic 2D lighting. Walk a dark house with WASD or arrow keys and aim a flashlight with the mouse. Lamps cast height-based shadows, doors can be closed, cracked or open, and a fish tank throws wavering light. Also described as a 2D visibility polygon and shadow casting demo.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: full-bleed game canvas, with a small translucent HUD pinned top-left and a key legend bottom-left. */
+:root {
+  --bg: #05060a;
+  --ink: #ebe7df;
+  --mute: #97a0b2;
+  --amber: #ffb866;
+  --panel: rgba(9, 11, 17, 0.74);
+  --line: rgba(255, 255, 255, 0.11);
+  --display: "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --body: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body {
+  margin: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 13px;
+  line-height: 1.45;
+}
+#stage { position: absolute; inset: 0; }
+#view { display: block; width: 100%; height: 100%; outline: none; cursor: crosshair; background: var(--bg); }
+.hud {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 12px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.panel {
+  align-self: flex-start;
+  max-width: min(100%, 340px);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  backdrop-filter: blur(6px);
+}
+.panel h1 {
+  margin: 0 0 2px;
+  font: 600 15px/1.2 var(--display);
+  letter-spacing: 0.02em;
+  color: var(--amber);
+}
+.panel .status { margin: 0; color: var(--mute); font-variant-numeric: tabular-nums; }
+.panel .hint { margin: 6px 0 0; color: var(--ink); min-height: 1.45em; }
+.keys {
+  align-self: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  max-width: min(100%, 560px);
+  color: var(--mute);
+  font-size: 12px;
+}
+.keys span { white-space: nowrap; }
+kbd {
+  font: 500 11px/1 var(--display);
+  padding: 2px 5px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.05);
+}
+@media (prefers-reduced-motion: reduce) { .panel { backdrop-filter: none; } }
+</style>
+
+<div id="stage">
+  <canvas id="view" tabindex="0" aria-label="Sightline game view. Use WASD or arrow keys to move and the mouse to aim the flashlight."></canvas>
+</div>
+<div class="hud">
+  <div class="panel">
+    <h1>Sightline</h1>
+    <p class="status" id="status">Loading…</p>
+    <p class="hint" id="hint">Click the game, then move with WASD or the arrow keys.</p>
+  </div>
+  <div class="keys">
+    <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows move</span>
+    <span>Mouse aims</span>
+    <span><kbd>Shift</kbd> sneak</span>
+    <span><kbd>E</kbd> door</span>
+    <span><kbd>F</kbd> flashlight</span>
+    <span><kbd>M</kbd> mood</span>
+    <span><kbd>C</kbd> view 360 / cone</span>
+    <span>Wheel zoom</span>
+  </div>
+</div>
+
+<script>
+(function () {
+'use strict';
+
+/* ------------------------------------------------------------------ constants */
+const TAU = Math.PI * 2;
+const EYE = 5.5;            // ft; occluders at least this tall block sight
+const RANGE = 30;           // ft; maximum view distance
+const PR = 1.0;             // player collision radius, ft
+const WALK = 8.5;           // ft per second
+const PK = 0.0045;          // parallax per foot of height (hint of wall sides)
+const SL = 14;              // static light cache resolution, px per ft
+const LM = 0.5;             // lightmap scale relative to screen
+const DIL = 1.0;            // ft; dilation so wall tops catch light and sight
+const CONE_HALF = 0.9;      // rad; view cone half angle in cone mode
+const AWARE = 3.4;          // ft; always-visible radius in cone mode
+const STEP = 1 / 60;
+const MINZ = 4, MAXZ = 36;
+
+const stage = document.getElementById('stage');
+const cv = document.getElementById('view');
+const ctx = cv.getContext('2d');
+const statusEl = document.getElementById('status');
+const hintEl = document.getElementById('hint');
+
+/* ------------------------------------------------------------------ helpers */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
+function hexRGB(c) { const n = parseInt(c.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
+function rgba(a, al) { return 'rgba(' + a[0] + ',' + a[1] + ',' + a[2] + ',' + al + ')'; }
+function shade(c, f) { const a = hexRGB(c); return 'rgb(' + Math.round(a[0] * f) + ',' + Math.round(a[1] * f) + ',' + Math.round(a[2] * f) + ')'; }
+function rng(seed) { return function () { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function pathFlat(c, a) { c.beginPath(); c.moveTo(a[0], a[1]); for (let i = 2; i < a.length; i += 2) c.lineTo(a[i], a[i + 1]); c.closePath(); }
+const rect = (x1, y1, x2, y2) => [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+const circ = (cx, cy, r, n) => { n = n || 8; const o = []; for (let i = 0; i < n; i++) o.push([cx + Math.cos(i / n * TAU + 0.39) * r, cy + Math.sin(i / n * TAU + 0.39) * r]); return o; };
+
+/* ------------------------------------------------------------------ level data (feet) */
+const BOUNDS = { w: 84, h: 56 };
+
+// [ax, ay, bx, by, thickness, extendStart, extendEnd]
+const WALLS_SRC = [
+  [0, 0, 84, 0, .9, 1, 1], [84, 0, 84, 56, .9, 1, 1], [84, 56, 0, 56, .9, 1, 1], [0, 56, 0, 0, .9, 1, 1],
+  [26, 0, 26, 14, .7, 1, 0], [26, 17.5, 26, 40, .7, 0, 0], [26, 43.5, 26, 56, .7, 0, 1],
+  [0, 28, 12, 28, .7, 1, 0], [15.5, 28, 26, 28, .7, 0, 1],
+  [44, 0, 44, 24, .7, 1, 0], [44, 28, 44, 34, .7, 0, 1], [44, 46, 44, 56, .7, 1, 1],
+  [58, 56, 70, 44, .7, 1, 1], [70, 44, 77, 44, .7, 1, 0], [80.5, 44, 84, 44, .7, 0, 1],
+  [70, 18, 78, 26, .7, 1, 1]
+];
+
+const DOORS_SRC = [
+  { id: 'D1', hinge: [26, 14], len: 3.5, closed: Math.PI / 2, swing: -1, state: 'cracked' },
+  { id: 'D2', hinge: [26, 40], len: 3.5, closed: Math.PI / 2, swing: 1, state: 'closed' },
+  { id: 'D3', hinge: [12, 28], len: 3.5, closed: 0, swing: 1, state: 'open' },
+  { id: 'D4', hinge: [44, 24], len: 4, closed: Math.PI / 2, swing: -1, state: 'cracked' },
+  { id: 'D5', hinge: [77, 44], len: 3.5, closed: 0, swing: -1, state: 'closed' }
+];
+const DOOR_ANGLE = { closed: 0, cracked: 12 * Math.PI / 180, open: 95 * Math.PI / 180 };
+const DOOR_ORDER = ['closed', 'cracked', 'open'];
+
+// material: opaque | glass | tank. style picks the top texture.
+const OBJECTS_SRC = [
+  // bedroom
+  { id: 'bed', poly: rect(3, 3, 11, 13), h: 2.2, mat: 'opaque', color: '#6b7aa0', style: 'fabric' },
+  { id: 'ns1', poly: rect(11.8, 3, 14.3, 5.5), h: 2, mat: 'opaque', color: '#5a3f2a', style: 'wood' },
+  { id: 'ward', poly: rect(19.8, 0.6, 25.5, 3.8), h: 6.5, mat: 'opaque', color: '#4a3626', style: 'wood' },
+  { id: 'stool', poly: circ(8, 18, 1.1, 8), h: 1, mat: 'opaque', color: '#8a4b4b', style: 'fabric' },
+  { id: 'chest', poly: rect(17, 22, 20.5, 25.2), h: 3, mat: 'opaque', color: '#6d4b2a', style: 'wood' },
+  // kitchen
+  { id: 'crateK', poly: rect(2, 31, 6, 35), h: 4, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'table', poly: rect(8, 38, 15, 44), h: 2.8, mat: 'opaque', color: '#7a5a3a', style: 'wood' },
+  { id: 'fridge', poly: rect(21, 28.8, 25.5, 32.4), h: 6.2, mat: 'opaque', color: '#c9d1d6', style: 'none' },
+  { id: 'counter', poly: rect(0.5, 51, 25.5, 55.5), h: 3, mat: 'opaque', color: '#8e8a82', style: 'none' },
+  // hallway
+  { id: 'crateH1', poly: rect(29, 7, 32.5, 10.5), h: 4, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'crateH2', poly: rect(32.6, 8, 35, 10.4), h: 2, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'console', poly: rect(33, 50, 40, 53.2), h: 2.6, mat: 'opaque', color: '#5b4330', style: 'wood' },
+  { id: 'bench', poly: rect(28, 30, 31, 36), h: 1.6, mat: 'opaque', color: '#4d5a4a', style: 'fabric' },
+  { id: 'plant', poly: circ(41, 5, 1.2, 10), h: 3, mat: 'opaque', color: '#3f5d3a', style: 'none' },
+  // living room
+  { id: 'sofa', poly: rect(50, 25, 60, 29.4), h: 2.8, mat: 'opaque', color: '#4d5e6b', style: 'fabric' },
+  { id: 'side', poly: rect(62.5, 27, 65.5, 30), h: 2.4, mat: 'opaque', color: '#5a3f2a', style: 'wood' },
+  { id: 'tank', poly: rect(60, 14, 68, 18), h: 3, mat: 'tank', color: '#1f5f75', style: 'none', tint: '#8fd8e8' },
+  { id: 'crateL1', poly: rect(50, 40, 54, 44), h: 4, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'crateL2', poly: rect(54.2, 41.5, 57.2, 44.5), h: 2, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'crateL3', poly: rect(50.5, 36.5, 53.5, 39.5), h: 1.5, mat: 'opaque', color: '#8b6a3c', style: 'crate' },
+  { id: 'pillar', poly: rect(71, 30, 73, 32), h: 9, mat: 'opaque', color: '#9a9a94', style: 'none' },
+  { id: 'book', poly: rect(80, 8, 83.6, 19), h: 6.5, mat: 'opaque', color: '#4a3322', style: 'wood' },
+  { id: 'glass1', poly: rect(43.8, 34, 44.2, 46), h: 8, mat: 'glass', color: '#a8d8ff', style: 'none' },
+  { id: 'lampPole', poly: circ(48.2, 31.5, 0.3, 6), h: 4.6, mat: 'opaque', color: '#2b2b2b', style: 'none' },
+  // storage nook
+  { id: 'boxN', poly: rect(80.5, 50.5, 83.4, 54), h: 3, mat: 'opaque', color: '#8b6a3c', style: 'crate' }
+];
+
+// on: id of the object the lamp sits on (it does not shadow its own lamp)
+const LIGHTS_SRC = [
+  { id: 'bed', x: 13.05, y: 4.2, radius: 17, color: '#ffb866', I: .95, soft: .5, sf: 2, on: 'ns1', bulb: true, shadeH: 2 },
+  { id: 'hall', x: 36.5, y: 51.6, radius: 15, color: '#ffd9a0', I: .9, soft: .5, sf: 2, on: 'console', bulb: true, shadeH: 2.6 },
+  { id: 'kit', x: 13, y: 42, radius: 15, color: '#d4efff', I: .8, soft: .6, sf: 1, on: null, flick: .38, bulb: false },
+  { id: 'tank', x: 64, y: 28.5, radius: 16, color: '#bfe6ff', I: .85, soft: .5, sf: 2.5, on: 'side', bulb: true, shadeH: 2.4 },
+  { id: 'floor', x: 48.2, y: 31.5, radius: 13, color: '#ffcf8a', I: .85, soft: .5, sf: 2, on: 'lampPole', bulb: true, shadeH: 4.6 },
+  { id: 'nook', x: 80, y: 47, radius: 9, color: '#ff7a5a', I: .8, soft: .4, sf: 2, on: null, bulb: true, shadeH: 3.5 }
+];
+
+const MOODS = [
+  { name: 'Dark house', amb: 0.045, col: '#7f93c9', lamps: true },
+  { name: 'Cave (pitch black)', amb: 0, col: '#ffffff', lamps: false },
+  { name: 'Office, daytime', amb: 0.55, col: '#fff4e2', lamps: true }
+];
+
+/* ------------------------------------------------------------------ build runtime geometry */
+function quadFromSeg(w) {
+  const ax = w[0], ay = w[1], bx = w[2], by = w[3], t = w[4];
+  const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy), ux = dx / L, uy = dy / L;
+  const nx = -uy * t / 2, ny = ux * t / 2;
+  const e0 = w[5] ? t / 2 : 0, e1 = w[6] ? t / 2 : 0;
+  const sx = ax - ux * e0, sy = ay - uy * e0, ex = bx + ux * e1, ey = by + uy * e1;
+  return [[sx + nx, sy + ny], [ex + nx, ey + ny], [ex - nx, ey - ny], [sx - nx, sy - ny]];
+}
+const walls = WALLS_SRC.map(w => ({ poly: quadFromSeg(w), h: 9 }));
+const doors = DOORS_SRC.map(d => Object.assign({ poly: null, h: 8 }, d));
+const objects = OBJECTS_SRC.map(o => {
+  let a = 0;
+  for (let i = 0; i < o.poly.length; i++) { const p = o.poly[i], q = o.poly[(i + 1) % o.poly.length]; a += p[0] * q[1] - q[0] * p[1]; }
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  o.poly.forEach(p => { x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]); x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]); });
+  return Object.assign({ area: a / 2, bb: [x0, y0, x1, y1], cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 }, o);
+});
+const objectsByHeight = objects.slice().sort((a, b) => a.h - b.h);
+
+function leafPoly(d) {
+  const ang = d.closed + d.swing * DOOR_ANGLE[d.state];
+  const dx = Math.cos(ang), dy = Math.sin(ang), nx = -dy * 0.14, ny = dx * 0.14;
+  const hx = d.hinge[0], hy = d.hinge[1], ex = hx + dx * d.len, ey = hy + dy * d.len;
+  return [[hx + nx, hy + ny], [ex + nx, ey + ny], [ex - nx, ey - ny], [hx - nx, hy - ny]];
+}
+
+let sightSegs = [], lightSegs = [], collideSegs = [];
+function addEdges(poly, arrs) {
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i], q = poly[(i + 1) % poly.length];
+    for (const a of arrs) a.push([p[0], p[1], q[0], q[1]]);
+  }
+}
+function rebuildGeometry() {
+  sightSegs = []; lightSegs = []; collideSegs = [];
+  walls.forEach(w => addEdges(w.poly, [sightSegs, lightSegs, collideSegs]));
+  doors.forEach(d => { d.poly = leafPoly(d); addEdges(d.poly, [sightSegs, lightSegs, collideSegs]); });
+  objects.forEach(o => {
+    addEdges(o.poly, [collideSegs]);
+    if (o.mat === 'opaque' && o.h >= EYE) addEdges(o.poly, [sightSegs]);
+  });
+}
+
+/* ------------------------------------------------------------------ visibility (angular sweep) */
+// Returns a flat array [x0,y0,x1,y1,...] of the polygon visible from (ox,oy) within range.
+function visPolygon(ox, oy, segs, range) {
+  const r2 = range * range, local = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i], dx = s[2] - s[0], dy = s[3] - s[1];
+    let t = ((ox - s[0]) * dx + (oy - s[1]) * dy) / (dx * dx + dy * dy || 1);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = s[0] + t * dx - ox, py = s[1] + t * dy - oy;
+    if (px * px + py * py <= r2) local.push(s);
+  }
+  const R = range;
+  local.push([ox - R, oy - R, ox + R, oy - R], [ox + R, oy - R, ox + R, oy + R], [ox + R, oy + R, ox - R, oy + R], [ox - R, oy + R, ox - R, oy - R]);
+  const angles = [], seen = new Set();
+  for (let i = 0; i < local.length; i++) {
+    const s = local[i];
+    for (let k = 0; k < 2; k++) {
+      const a = Math.atan2(s[k * 2 + 1] - oy, s[k * 2] - ox), key = Math.round(a * 4000);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      angles.push(a - 1e-4, a, a + 1e-4);
+    }
+  }
+  angles.sort((p, q) => p - q);
+  const out = [];
+  for (let i = 0; i < angles.length; i++) {
+    const a = angles[i], dx = Math.cos(a), dy = Math.sin(a);
+    let best = Infinity;
+    for (let j = 0; j < local.length; j++) {
+      const s = local[j], sx = s[2] - s[0], sy = s[3] - s[1];
+      const den = dx * sy - dy * sx;
+      if (den === 0) continue;
+      const wx = s[0] - ox, wy = s[1] - oy;
+      const t = (wx * sy - wy * sx) / den, u = (wx * dy - wy * dx) / den;
+      if (t > 1e-6 && u >= -1e-9 && u <= 1 + 1e-9 && t < best) best = t;
+    }
+    if (best < Infinity) out.push(ox + dx * best, oy + dy * best);
+  }
+  return out;
+}
+
+// Shadow quads: only edges facing away from the light, pushed outward by height * factor.
+function backQuads(o, lx, ly, len) {
+  const P = o.poly, n = P.length, out = [];
+  for (let i = 0; i < n; i++) {
+    const a = P[i], b = P[(i + 1) % n];
+    let nx = b[1] - a[1], ny = -(b[0] - a[0]);
+    if (o.area < 0) { nx = -nx; ny = -ny; }
+    const mx = (a[0] + b[0]) / 2 - lx, my = (a[1] + b[1]) / 2 - ly;
+    if (nx * mx + ny * my > 0) {
+      const da = Math.hypot(a[0] - lx, a[1] - ly) || 1, db = Math.hypot(b[0] - lx, b[1] - ly) || 1;
+      out.push([a[0], a[1], b[0], b[1],
+        b[0] + (b[0] - lx) / db * len, b[1] + (b[1] - ly) / db * len,
+        a[0] + (a[0] - lx) / da * len, a[1] + (a[1] - ly) / da * len]);
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ patterns (procedural textures) */
+function patt(draw, seed) {
+  const c2 = mk(128, 128), c = c2.getContext('2d');
+  draw(c, rng(seed || 7));
+  const p = ctx.createPattern(c2, 'repeat');
+  try { p.setTransform(new DOMMatrix().scale(1 / 32)); } catch (e) { /* older browsers keep pixel scale */ }
+  return p;
+}
+function woodPattern(base, vary, seed) {
+  return patt((c, r) => {
+    for (let row = 0; row < 8; row++) {
+      const y = row * 16, off = (row * 41) % 128;
+      for (let seg = 0; seg < 2; seg++) {
+        const x0 = (off + seg * 64) % 128;
+        c.fillStyle = shade(base, 1 + (r() - .5) * vary);
+        c.fillRect(x0, y, 64, 16);
+        if (x0 + 64 > 128) c.fillRect(x0 - 128, y, 64, 16);
+        c.strokeStyle = 'rgba(0,0,0,.07)'; c.lineWidth = 1;
+        for (let g = 0; g < 4; g++) { const gy = y + 2 + r() * 12; c.beginPath(); c.moveTo(x0, gy); c.lineTo(x0 + 64, gy + (r() - .5) * 2); c.stroke(); }
+        c.fillStyle = 'rgba(0,0,0,.4)'; c.fillRect(x0, y, 1.2, 16);
+        if (x0 + 64 > 128) c.fillRect(x0 - 128, y, 1.2, 16);
+      }
+      c.fillStyle = 'rgba(0,0,0,.32)'; c.fillRect(0, y, 128, 1);
+    }
+  }, seed);
+}
+function noisePattern(base, amt, seed) {
+  return patt((c, r) => {
+    c.fillStyle = base; c.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 3200; i++) {
+      c.fillStyle = r() > .5 ? 'rgba(255,255,255,' + amt + ')' : 'rgba(0,0,0,' + amt * 1.5 + ')';
+      c.fillRect(r() * 128, r() * 128, 1.6, 1.6);
+    }
+  }, seed);
+}
+function tilePattern(a, b) {
+  return patt((c, r) => {
+    for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) { c.fillStyle = (i + j) % 2 ? a : b; c.fillRect(i * 64, j * 64, 64, 64); }
+    for (let i = 0; i < 1500; i++) { c.fillStyle = 'rgba(0,0,0,.05)'; c.fillRect(r() * 128, r() * 128, 1.5, 1.5); }
+    c.strokeStyle = 'rgba(0,0,0,.5)'; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(0, 0); c.lineTo(128, 0); c.moveTo(0, 64); c.lineTo(128, 64); c.moveTo(0, 0); c.lineTo(0, 128); c.moveTo(64, 0); c.lineTo(64, 128); c.stroke();
+  }, 11);
+}
+function cratePattern() {
+  return patt((c, r) => {
+    c.fillStyle = '#8a6a3e'; c.fillRect(0, 0, 128, 128);
+    c.strokeStyle = 'rgba(0,0,0,.45)'; c.lineWidth = 2;
+    for (let i = 0; i <= 6; i++) { c.beginPath(); c.moveTo(0, i * 21.3); c.lineTo(128, i * 21.3); c.stroke(); }
+    c.strokeStyle = 'rgba(40,24,8,.55)'; c.lineWidth = 7;
+    c.beginPath(); c.moveTo(4, 4); c.lineTo(124, 124); c.moveTo(124, 4); c.lineTo(4, 124); c.stroke();
+    for (let i = 0; i < 700; i++) { c.fillStyle = 'rgba(0,0,0,.07)'; c.fillRect(r() * 128, r() * 128, 8, 1); }
+  }, 5);
+}
+const PAT = {
+  carpet: noisePattern('#4a4152', .06, 3),
+  tile: tilePattern('#b9bdb4', '#8e948c'),
+  woodL: woodPattern('#8a6a47', .22, 21),
+  woodD: woodPattern('#6b4d33', .26, 23),
+  concrete: noisePattern('#7c7f84', .07, 9),
+  plaster: noisePattern('#8d8579', .05, 17),
+  crate: cratePattern(),
+  wood: woodPattern('#7a5a3a', .3, 31),
+  fabric: noisePattern('#9aa0a8', .07, 41)
+};
+const FLOORS = [
+  [[[0, 0], [26, 0], [26, 28], [0, 28]], 'carpet'],
+  [[[0, 28], [26, 28], [26, 56], [0, 56]], 'tile'],
+  [[[26, 0], [44, 0], [44, 56], [26, 56]], 'woodL'],
+  [[[44, 0], [84, 0], [84, 56], [44, 56]], 'woodD'],
+  [[[58, 56], [70, 44], [84, 44], [84, 56]], 'concrete']
+];
+
+/* ------------------------------------------------------------------ lights */
+const SOFT = [[0, 0], [.8, .3], [-.5, .7], [-.3, -.8]];
+function setupLight(L, S) {
+  L.rgb = hexRGB(L.color); L.S = S;
+  L.size = Math.ceil(2 * L.radius * S);
+  L.canvas = mk(L.size, L.size); L.ctx = L.canvas.getContext('2d');
+  L.tmp = mk(L.size, L.size); L.tctx = L.tmp.getContext('2d');
+  L.vis = null; L.dirty = true;
+}
+const lights = LIGHTS_SRC.map(src => { const L = Object.assign({ static: true }, src); setupLight(L, SL); return L; });
+
+const flash = { x: 0, y: 0, radius: 26, color: '#fff1d6', I: 1, soft: .32, sf: 2, on: null };
+setupLight(flash, 12);
+flash.mask = mk(flash.size, flash.size); flash.mctx = flash.mask.getContext('2d');
+const glowL = { x: 0, y: 0, radius: 3.6, color: '#a9b8da', I: .3, soft: 0, sf: 2, on: null };
+setupLight(glowL, 16);
+
+function renderLight(L, offs, cone) {
+  const S = L.S, size = L.size, h = size / 2, c = L.ctx, t = L.tctx;
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1; c.clearRect(0, 0, size, size);
+  const objs = [];
+  for (const o of objects) {
+    if (o.id === L.on) continue;
+    const dx = Math.max(o.bb[0] - L.x, 0, L.x - o.bb[2]), dy = Math.max(o.bb[1] - L.y, 0, L.y - o.bb[3]);
+    if (dx * dx + dy * dy <= L.radius * L.radius) objs.push(o);
+  }
+  const col = L.rgb;
+  for (let k = 0; k < offs.length; k++) {
+    const ox = L.x + offs[k][0], oy = L.y + offs[k][1];
+    const poly = visPolygon(ox, oy, lightSegs, L.radius);
+    if (k === 0) L.vis = poly;
+    t.setTransform(1, 0, 0, 1, 0, 0); t.globalCompositeOperation = 'source-over'; t.globalAlpha = 1; t.clearRect(0, 0, size, size);
+    t.setTransform(S, 0, 0, S, h - L.x * S, h - L.y * S);
+    const g = t.createRadialGradient(L.x, L.y, 0, L.x, L.y, L.radius);
+    g.addColorStop(0, rgba(col, L.I)); g.addColorStop(.3, rgba(col, L.I * .72));
+    g.addColorStop(.65, rgba(col, L.I * .25)); g.addColorStop(1, rgba(col, 0));
+    pathFlat(t, poly);
+    t.save(); t.clip(); t.fillStyle = g; t.fillRect(L.x - L.radius, L.y - L.radius, 2 * L.radius, 2 * L.radius); t.restore();
+    t.lineWidth = DIL; t.lineJoin = 'round'; t.strokeStyle = g; t.stroke();
+    t.globalCompositeOperation = 'destination-out'; t.fillStyle = '#000';
+    for (const o of objs) {
+      t.globalAlpha = o.mat === 'glass' ? 0.22 : 1;
+      const qs = backQuads(o, ox, oy, o.h * L.sf);
+      for (const q of qs) { t.beginPath(); t.moveTo(q[0], q[1]); t.lineTo(q[2], q[3]); t.lineTo(q[4], q[5]); t.lineTo(q[6], q[7]); t.closePath(); t.fill(); }
+    }
+    t.globalAlpha = 1;
+    c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'lighter'; c.globalAlpha = 1 / offs.length;
+    c.drawImage(L.tmp, 0, 0);
+  }
+  c.globalAlpha = 1;
+  if (cone) {
+    const m = L.mctx;
+    m.setTransform(1, 0, 0, 1, 0, 0); m.globalCompositeOperation = 'source-over'; m.clearRect(0, 0, size, size);
+    m.globalCompositeOperation = 'lighter'; m.fillStyle = 'rgba(255,255,255,0.125)';
+    for (let k = 0; k < 8; k++) {
+      const half = cone.half * (1 - 0.45 * k / 7);
+      m.beginPath(); m.moveTo(h, h); m.arc(h, h, L.radius * S * 1.1, cone.ang - half, cone.ang + half); m.closePath(); m.fill();
+    }
+    c.globalCompositeOperation = 'destination-in'; c.drawImage(L.mask, 0, 0);
+    c.globalCompositeOperation = 'source-over';
+  }
+}
+function renderStatic(L) {
+  renderLight(L, SOFT.map(v => [v[0] * L.soft, v[1] * L.soft]), null);
+  L.dirty = false;
+}
+
+/* ------------------------------------------------------------------ state */
+const player = { x: 35, y: 20, ang: 0 };
+const npc = { x: 33, y: 14, ang: 0, wp: 1, speed: 3.4, path: [[33, 14], [41, 14], [41, 46], [33, 46]] };
+let flashOn = true, moodIdx = 0, sightMode = 'full360', userZoom = 1;
+let W = 800, H = 600, zoom = 12, zoomInit = false;
+const cam = { x: player.x, y: player.y };
+const keys = new Set();
+const mouse = { x: 400, y: 300 };
+let sightPoly = [], scene, sctx, lmap, lctx, sight, sgc, beam, bctx, coneC, cctx;
+let nearDoor = null, fps = 60;
+
+function resize() {
+  const r = stage.getBoundingClientRect();
+  W = Math.max(320, Math.floor(r.width)); H = Math.max(240, Math.floor(r.height));
+  cv.width = W; cv.height = H;
+  scene = mk(W, H); sctx = scene.getContext('2d');
+  lmap = mk(Math.ceil(W * LM), Math.ceil(H * LM)); lctx = lmap.getContext('2d');
+  beam = mk(lmap.width, lmap.height); bctx = beam.getContext('2d');
+  sight = mk(W, H); sgc = sight.getContext('2d');
+  coneC = mk(W, H); cctx = coneC.getContext('2d');
+}
+
+/* ------------------------------------------------------------------ simulation */
+function moveCircle(p, dx, dy) {
+  p.x += dx; p.y += dy;
+  for (let it = 0; it < 3; it++) {
+    for (let i = 0; i < collideSegs.length; i++) {
+      const s = collideSegs[i], ex = s[2] - s[0], ey = s[3] - s[1];
+      let t = ((p.x - s[0]) * ex + (p.y - s[1]) * ey) / (ex * ex + ey * ey || 1);
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const cx = s[0] + ex * t, cy = s[1] + ey * t;
+      let nx = p.x - cx, ny = p.y - cy;
+      const d = Math.hypot(nx, ny);
+      if (d < PR) {
+        if (d < 1e-6) { const l = Math.hypot(ex, ey) || 1; nx = -ey / l; ny = ex / l; } else { nx /= d; ny /= d; }
+        p.x += nx * (PR - d); p.y += ny * (PR - d);
+      }
+    }
+  }
+}
+function screenToWorld(sx, sy) { return { x: (sx - W / 2) / zoom + cam.x, y: (sy - H / 2) / zoom + cam.y }; }
+function nearestDoor() {
+  let best = null, bd = 3.8;
+  for (const d of doors) {
+    const dx = d.hinge[0] + Math.cos(d.closed) * d.len / 2 - player.x, dy = d.hinge[1] + Math.sin(d.closed) * d.len / 2 - player.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < bd) { bd = dist; best = d; }
+  }
+  return best;
+}
+function cycleDoor(d) {
+  d.state = DOOR_ORDER[(DOOR_ORDER.indexOf(d.state) + 1) % 3];
+  rebuildGeometry();
+  lights.forEach(L => { L.dirty = true; });
+  moveCircle(player, 0, 0);
+}
+function step(dt) {
+  let mx = 0, my = 0;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) my -= 1;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) my += 1;
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) mx -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) mx += 1;
+  const sp = (keys.has('ShiftLeft') || keys.has('ShiftRight')) ? WALK * 0.5 : WALK;
+  if (mx || my) { const l = Math.hypot(mx, my); moveCircle(player, mx / l * sp * dt, my / l * sp * dt); }
+  const mw = screenToWorld(mouse.x, mouse.y);
+  player.ang = Math.atan2(mw.y - player.y, mw.x - player.x);
+  const tgt = npc.path[npc.wp], dx = tgt[0] - npc.x, dy = tgt[1] - npc.y, d = Math.hypot(dx, dy);
+  if (d < 0.2) npc.wp = (npc.wp + 1) % npc.path.length;
+  else { npc.x += dx / d * npc.speed * dt; npc.y += dy / d * npc.speed * dt; npc.ang = Math.atan2(dy, dx); }
+  nearDoor = nearestDoor();
+}
+
+/* ------------------------------------------------------------------ camera */
+function angDiff(a, b) { const d = a - b; return Math.atan2(Math.sin(d), Math.cos(d)); }
+function targetZoom(poly) {
+  let minx = player.x, maxx = player.x, miny = player.y, maxy = player.y;
+  for (let i = 0; i < poly.length; i += 2) {
+    const x = poly[i], y = poly[i + 1];
+    if (sightMode === 'cone') {
+      const d = Math.hypot(x - player.x, y - player.y);
+      if (d > AWARE && Math.abs(angDiff(Math.atan2(y - player.y, x - player.x), player.ang)) > CONE_HALF) continue;
+    }
+    if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y;
+  }
+  const hw = Math.max(player.x - minx, maxx - player.x) + 3, hh = Math.max(player.y - miny, maxy - player.y) + 3;
+  return clamp(Math.min(W / (2 * hw), H / (2 * hh)) * userZoom, MINZ, MAXZ);
+}
+function updateCamera(dt) {
+  const tz = targetZoom(sightPoly);
+  if (!zoomInit) { zoom = tz; zoomInit = true; cam.x = player.x; cam.y = player.y; }
+  const rate = tz < zoom ? 1.0 : 2.5;   // zooms out slowly, in a bit quicker
+  zoom += (tz - zoom) * (1 - Math.exp(-rate * dt));
+  const hw = W / (2 * zoom), hh = H / (2 * zoom);
+  const tx = BOUNDS.w > 2 * hw ? clamp(player.x, hw, BOUNDS.w - hw) : BOUNDS.w / 2;
+  const ty = BOUNDS.h > 2 * hh ? clamp(player.y, hh, BOUNDS.h - hh) : BOUNDS.h / 2;
+  const f = 1 - Math.exp(-12 * dt);
+  cam.x += (tx - cam.x) * f; cam.y += (ty - cam.y) * f;
+}
+function worldTransform(c) { c.setTransform(zoom, 0, 0, zoom, W / 2 - cam.x * zoom, H / 2 - cam.y * zoom); }
+
+/* ------------------------------------------------------------------ scene (albedo) pass */
+function prism(c, poly, h, color, pat, sideF) {
+  const k = h * PK, top = poly.map(p => [p[0] + (p[0] - cam.x) * k, p[1] + (p[1] - cam.y) * k]);
+  c.fillStyle = shade(color, sideF || 0.55);
+  for (let i = 0; i < poly.length; i++) {
+    const j = (i + 1) % poly.length;
+    c.beginPath(); c.moveTo(poly[i][0], poly[i][1]); c.lineTo(poly[j][0], poly[j][1]); c.lineTo(top[j][0], top[j][1]); c.lineTo(top[i][0], top[i][1]); c.closePath(); c.fill();
+  }
+  c.beginPath(); c.moveTo(top[0][0], top[0][1]); for (let i = 1; i < top.length; i++) c.lineTo(top[i][0], top[i][1]); c.closePath();
+  c.fillStyle = color; c.fill();
+  if (pat) { c.globalAlpha = 0.38; c.fillStyle = pat; c.fill(); c.globalAlpha = 1; }
+  c.strokeStyle = 'rgba(0,0,0,.35)'; c.lineWidth = 0.05; c.stroke();
+  return k;
+}
+function prismTops(c, items, color, pat) {
+  for (const it of items) {
+    const k = it.h * PK, top = it.poly.map(p => [p[0] + (p[0] - cam.x) * k, p[1] + (p[1] - cam.y) * k]);
+    c.beginPath(); c.moveTo(top[0][0], top[0][1]); for (let i = 1; i < top.length; i++) c.lineTo(top[i][0], top[i][1]); c.closePath();
+    c.fillStyle = it.topColor || color; c.fill();
+    if (pat && !it.topColor) { c.globalAlpha = 0.5; c.fillStyle = pat; c.fill(); c.globalAlpha = 1; }
+    c.strokeStyle = 'rgba(0,0,0,.4)'; c.lineWidth = 0.05; c.stroke();
+  }
+}
+function prismSides(c, items, color) {
+  c.fillStyle = color;
+  for (const it of items) {
+    const k = it.h * PK, poly = it.poly;
+    for (let i = 0; i < poly.length; i++) {
+      const j = (i + 1) % poly.length, a = poly[i], b = poly[j];
+      c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]);
+      c.lineTo(b[0] + (b[0] - cam.x) * k, b[1] + (b[1] - cam.y) * k); c.lineTo(a[0] + (a[0] - cam.x) * k, a[1] + (a[1] - cam.y) * k);
+      c.closePath(); c.fill();
+    }
+  }
+}
+function fishPos(o, i, t) {
+  return {
+    x: o.cx + Math.sin(t * (0.5 + 0.13 * i) + i * 2.1) * 3.2,
+    y: o.cy + Math.sin(t * (0.7 + 0.11 * i) + i * 1.3) * 1.0,
+    vx: Math.cos(t * (0.5 + 0.13 * i) + i * 2.1)
+  };
+}
+const FISH = 5;
+function drawPerson(c, x, y, a, col) {
+  c.save(); c.translate(x, y); c.rotate(a);
+  c.fillStyle = col.jacket; c.beginPath(); c.ellipse(0, 0, 0.48, 0.88, 0, 0, TAU); c.fill();
+  c.strokeStyle = col.jacket; c.lineWidth = 0.34; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(0, 0.7); c.lineTo(0.7, 0.45); c.stroke();
+  c.beginPath(); c.moveTo(0, -0.7); c.lineTo(0.45, -0.45); c.stroke();
+  c.fillStyle = col.skin; c.beginPath(); c.arc(0.76, 0.45, 0.16, 0, TAU); c.fill(); c.beginPath(); c.arc(0.5, -0.45, 0.15, 0, TAU); c.fill();
+  c.fillStyle = col.torch || '#222'; c.fillRect(0.7, 0.37, 0.4, 0.16);
+  c.fillStyle = col.skin; c.beginPath(); c.arc(0.04, 0, 0.4, 0, TAU); c.fill();
+  c.fillStyle = col.hair; c.beginPath(); c.ellipse(-0.08, 0, 0.34, 0.38, 0, 0, TAU); c.fill();
+  c.restore();
+}
+function drawScene(t) {
+  const c = sctx;
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  c.fillStyle = '#000'; c.fillRect(0, 0, W, H);
+  worldTransform(c);
+  for (const f of FLOORS) { pathFlat(c, [].concat.apply([], f[0])); c.fillStyle = PAT[f[1]]; c.fill(); }
+  // finite-height objects, low to high
+  for (const o of objectsByHeight) {
+    if (o.mat === 'glass') continue;
+    const k = prism(c, o.poly, o.h, o.color, o.style === 'none' ? null : PAT[o.style]);
+    if (o.mat === 'tank') {
+      c.save(); c.translate((o.cx - cam.x) * k, (o.cy - cam.y) * k);
+      const x0 = o.bb[0] + 0.35, y0 = o.bb[1] + 0.35, x1 = o.bb[2] - 0.35, y1 = o.bb[3] - 0.35;
+      const g = c.createLinearGradient(x0, y0, x1, y1); g.addColorStop(0, '#3a9ab6'); g.addColorStop(1, '#1f6a80');
+      c.fillStyle = g; c.fillRect(x0, y0, x1 - x0, y1 - y0);
+      c.strokeStyle = 'rgba(255,255,255,.16)'; c.lineWidth = 0.06;
+      for (let r = 0; r < 3; r++) { c.beginPath(); for (let x = x0; x <= x1; x += 0.4) { const y = y0 + (r + 1) * (y1 - y0) / 4 + Math.sin(x * 2 + t * 1.6 + r) * 0.12; if (x === x0) c.moveTo(x, y); else c.lineTo(x, y); } c.stroke(); }
+      for (let i = 0; i < FISH; i++) {
+        const fp = fishPos(o, i, t), dir = fp.vx >= 0 ? 1 : -1;
+        c.save(); c.translate(fp.x, fp.y); c.scale(dir, 1);
+        c.fillStyle = i % 2 ? '#ff9a4a' : '#ffd36b';
+        c.beginPath(); c.ellipse(0, 0, 0.36, 0.15, 0, 0, TAU); c.fill();
+        c.beginPath(); c.moveTo(-0.3, 0); c.lineTo(-0.62, -0.17); c.lineTo(-0.62, 0.17); c.closePath(); c.fill();
+        c.restore();
+      }
+      c.restore();
+    }
+  }
+  // lamp shades
+  for (const L of lights) {
+    if (!L.bulb) continue;
+    const k = L.shadeH * PK, x = L.x + (L.x - cam.x) * k, y = L.y + (L.y - cam.y) * k;
+    c.fillStyle = '#e8d7b0'; c.beginPath(); c.arc(x, y, 0.62, 0, TAU); c.fill();
+    c.strokeStyle = 'rgba(0,0,0,.4)'; c.lineWidth = 0.06; c.stroke();
+    c.fillStyle = '#f7ecd0'; c.beginPath(); c.arc(x, y, 0.3, 0, TAU); c.fill();
+  }
+  // glass
+  for (const o of objects) {
+    if (o.mat !== 'glass') continue;
+    const k = o.h * PK, top = o.poly.map(p => [p[0] + (p[0] - cam.x) * k, p[1] + (p[1] - cam.y) * k]);
+    c.beginPath(); c.moveTo(top[0][0], top[0][1]); for (let i = 1; i < 4; i++) c.lineTo(top[i][0], top[i][1]); c.closePath();
+    c.fillStyle = 'rgba(168,216,255,.30)'; c.fill(); c.strokeStyle = 'rgba(225,242,255,.75)'; c.lineWidth = 0.07; c.stroke();
+  }
+  // the visitor
+  drawPerson(c, npc.x, npc.y, npc.ang, { jacket: '#9a3a3a', skin: '#d6a37e', hair: '#1d1712', torch: '#222' });
+  // walls and doors: all sides first, then all tops, so corners stay clean
+  const dl = doors.map(d => ({ poly: d.poly, h: d.h }));
+  prismSides(c, walls, shade('#8d8579', 0.5)); prismSides(c, dl, shade('#7b5230', 0.55));
+  prismTops(c, walls, '#8d8579', PAT.plaster); prismTops(c, dl, '#7b5230', null);
+  for (const d of doors) { c.fillStyle = '#c9a24a'; c.beginPath(); c.arc(d.hinge[0], d.hinge[1], 0.17, 0, TAU); c.fill(); }
+}
+
+/* ------------------------------------------------------------------ lightmap */
+function flicker(L, t) {
+  if (!L.flick) return 1;
+  const burst = Math.sin(t * 2.7 + L.x) > 0.6 ? 1 : 0.15;
+  return 1 - L.flick * burst * (0.5 + 0.5 * Math.sin(t * 67));
+}
+function glow(c, x, y, r, col, a) {
+  const g = c.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgba(col, a)); g.addColorStop(1, rgba(col, 0));
+  c.fillStyle = g; c.fillRect(x - r, y - r, 2 * r, 2 * r);
+}
+function drawLightmap(t) {
+  const c = lctx, m = MOODS[moodIdx], col = hexRGB(m.col), a = m.amb;
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  c.fillStyle = 'rgb(' + (col[0] * a | 0) + ',' + (col[1] * a | 0) + ',' + (col[2] * a | 0) + ')'; c.fillRect(0, 0, lmap.width, lmap.height);
+  c.globalCompositeOperation = 'lighter';
+  const s = zoom * LM, ox = (W / 2 - cam.x * zoom) * LM, oy = (H / 2 - cam.y * zoom) * LM;
+  const vw = lmap.width, vh = lmap.height;
+  if (m.lamps) {
+    for (const L of lights) {
+      const x = ox + (L.x - L.radius) * s, y = oy + (L.y - L.radius) * s, sz = 2 * L.radius * s;
+      if (x > vw || y > vh || x + sz < 0 || y + sz < 0) continue;
+      if (L.dirty) renderStatic(L);
+      c.globalAlpha = flicker(L, t); c.drawImage(L.canvas, x, y, sz, sz);
+    }
+    c.globalAlpha = 1;
+    drawBeams(t, s, ox, oy);
+  }
+  if (flashOn) {
+    const hx = player.x + Math.cos(player.ang) * 0.78 - Math.sin(player.ang) * 0.44;
+    const hy = player.y + Math.sin(player.ang) * 0.78 + Math.cos(player.ang) * 0.44;
+    flash.x = hx; flash.y = hy;
+    const px = -Math.sin(player.ang) * flash.soft, py = Math.cos(player.ang) * flash.soft;
+    renderLight(flash, [[0, 0], [px, py], [-px, -py]], { ang: player.ang, half: 0.46 });
+    c.globalCompositeOperation = 'lighter'; c.globalAlpha = 1;
+    c.drawImage(flash.canvas, ox + (flash.x - flash.radius) * s, oy + (flash.y - flash.radius) * s, 2 * flash.radius * s, 2 * flash.radius * s);
+  }
+  glowL.x = player.x; glowL.y = player.y;
+  renderLight(glowL, [[0, 0]], null);
+  c.globalCompositeOperation = 'lighter'; c.globalAlpha = 1;
+  c.drawImage(glowL.canvas, ox + (glowL.x - glowL.radius) * s, oy + (glowL.y - glowL.radius) * s, 2 * glowL.radius * s, 2 * glowL.radius * s);
+  c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+}
+// Light that passes through the tank: dimmer, tinted, and streaked with moving fish shadows.
+function drawBeams(t, s, ox, oy) {
+  for (const L of lights) {
+    if (!L.vis) continue;
+    for (const o of objects) {
+      if (o.mat !== 'tank') continue;
+      if (Math.hypot(L.x - o.cx, L.y - o.cy) > L.radius) continue;
+      const len = o.h * L.sf, quads = backQuads(o, L.x, L.y, len);
+      if (!quads.length) continue;
+      const b = bctx, tint = hexRGB(o.tint);
+      b.setTransform(1, 0, 0, 1, 0, 0); b.globalCompositeOperation = 'source-over'; b.globalAlpha = 1; b.clearRect(0, 0, beam.width, beam.height);
+      b.save(); b.setTransform(s, 0, 0, s, ox, oy);
+      pathFlat(b, L.vis); b.clip();
+      b.beginPath(); for (const q of quads) { b.moveTo(q[0], q[1]); b.lineTo(q[2], q[3]); b.lineTo(q[4], q[5]); b.lineTo(q[6], q[7]); b.closePath(); }
+      b.clip();
+      const wav = 0.82 + 0.18 * Math.sin(t * 1.9) + 0.08 * Math.sin(t * 4.3 + 1);
+      const g = b.createRadialGradient(L.x, L.y, 0, L.x, L.y, L.radius);
+      g.addColorStop(0, rgba(tint, Math.min(1, 0.62 * L.I * wav))); g.addColorStop(1, rgba(tint, 0));
+      b.fillStyle = g; b.fillRect(L.x - L.radius, L.y - L.radius, 2 * L.radius, 2 * L.radius);
+      b.globalCompositeOperation = 'destination-out'; b.fillStyle = 'rgba(0,0,0,0.6)';
+      for (let i = 0; i < FISH; i++) {
+        const fp = fishPos(o, i, t); let ux = fp.x - L.x, uy = fp.y - L.y; const ul = Math.hypot(ux, uy) || 1; ux /= ul; uy /= ul;
+        const nx = -uy, ny = ux, left = [], right = [];
+        for (let k = 0; k <= 7; k++) {
+          const d = len * k / 7, wob = Math.sin(t * 2.3 + i * 1.7 + d * 1.1) * 0.12 * d, w = 0.22 + 0.12 * d;
+          const cx = fp.x + ux * d + nx * wob, cy = fp.y + uy * d + ny * wob;
+          left.push(cx + nx * w, cy + ny * w); right.push(cx - nx * w, cy - ny * w);
+        }
+        b.beginPath(); b.moveTo(left[0], left[1]);
+        for (let k = 2; k < left.length; k += 2) b.lineTo(left[k], left[k + 1]);
+        for (let k = right.length - 2; k >= 0; k -= 2) b.lineTo(right[k], right[k + 1]);
+        b.closePath(); b.fill();
+      }
+      b.restore();
+      lctx.globalCompositeOperation = 'lighter'; lctx.globalAlpha = 1; lctx.drawImage(beam, 0, 0);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ sight mask */
+function drawSight() {
+  const c = sgc;
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1; c.clearRect(0, 0, W, H);
+  c.save(); worldTransform(c);
+  const g = c.createRadialGradient(player.x, player.y, 0, player.x, player.y, RANGE);
+  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(.55, 'rgba(255,255,255,.95)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+  pathFlat(c, sightPoly);
+  c.save(); c.clip(); c.fillStyle = g; c.fillRect(player.x - RANGE, player.y - RANGE, 2 * RANGE, 2 * RANGE); c.restore();
+  c.lineWidth = DIL; c.lineJoin = 'round'; c.strokeStyle = g; c.stroke();
+  c.restore();
+  if (sightMode === 'cone') {
+    const k = cctx;
+    k.setTransform(1, 0, 0, 1, 0, 0); k.globalCompositeOperation = 'source-over'; k.clearRect(0, 0, W, H);
+    k.globalCompositeOperation = 'lighter'; worldTransform(k);
+    k.fillStyle = 'rgba(255,255,255,0.1667)';
+    for (let i = 0; i < 6; i++) {
+      const half = CONE_HALF * (1 - 0.3 * i / 5);
+      k.beginPath(); k.moveTo(player.x, player.y); k.arc(player.x, player.y, RANGE * 1.05, player.ang - half, player.ang + half); k.closePath(); k.fill();
+    }
+    const ag = k.createRadialGradient(player.x, player.y, 0, player.x, player.y, AWARE);
+    ag.addColorStop(0, 'rgba(255,255,255,1)'); ag.addColorStop(.6, 'rgba(255,255,255,.9)'); ag.addColorStop(1, 'rgba(255,255,255,0)');
+    k.fillStyle = ag; k.fillRect(player.x - AWARE, player.y - AWARE, 2 * AWARE, 2 * AWARE);
+    c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'destination-in'; c.drawImage(coneC, 0, 0);
+    c.globalCompositeOperation = 'source-over';
+  }
+}
+
+/* ------------------------------------------------------------------ frame */
+function render(t) {
+  drawScene(t);
+  drawLightmap(t);
+  drawSight();
+  const c = sctx, m = MOODS[moodIdx];
+  c.setTransform(1, 0, 0, 1, 0, 0); c.globalAlpha = 1;
+  c.globalCompositeOperation = 'multiply'; c.drawImage(lmap, 0, 0, W, H);
+  c.globalCompositeOperation = 'screen'; c.globalAlpha = 0.16; c.drawImage(lmap, 0, 0, W, H);
+  c.globalAlpha = 1; c.globalCompositeOperation = 'source-over';
+  // post-light: lamp bulbs glow on their own, and the player is always faintly self-visible
+  worldTransform(c);
+  c.globalCompositeOperation = 'lighter';
+  if (m.lamps) for (const L of lights) if (L.bulb) glow(c, L.x, L.y, 1.7, L.rgb, 0.55 * flicker(L, t));
+  if (flashOn) glow(c, flash.x, flash.y, 0.7, [255, 244, 214], 0.75);
+  c.globalCompositeOperation = 'source-over';
+  drawPerson(c, player.x, player.y, player.ang, { jacket: '#2e5068', skin: '#b98d6c', hair: '#1e1812', torch: '#444' });
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.globalCompositeOperation = 'destination-in';
+  try { c.filter = 'blur(2px)'; } catch (e) { /* filter not supported */ }
+  c.drawImage(sight, 0, 0);
+  try { c.filter = 'none'; } catch (e) { /* ignore */ }
+  c.globalCompositeOperation = 'source-over';
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#04050a'; ctx.fillRect(0, 0, W, H);
+  ctx.drawImage(scene, 0, 0);
+}
+
+let last = 0, acc = 0, hudT = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!last) last = now;
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  fps += (1 / Math.max(dt, 1e-3) - fps) * 0.05;
+  acc += dt;
+  while (acc >= STEP) { step(STEP); acc -= STEP; }
+  sightPoly = visPolygon(player.x, player.y, sightSegs, RANGE);
+  updateCamera(dt);
+  render(now / 1000);
+  hudT += dt;
+  if (hudT > 0.25) { hudT = 0; updateHud(); }
+}
+function updateHud() {
+  statusEl.textContent = MOODS[moodIdx].name + ' · ' + (sightMode === 'cone' ? 'cone view' : '360 view') + ' · flashlight ' + (flashOn ? 'on' : 'off') + ' · ' + Math.round(fps) + ' fps';
+  if (nearDoor) hintEl.textContent = 'E: ' + ({ closed: 'crack', cracked: 'open', open: 'close' })[nearDoor.state] + ' the door (now ' + nearDoor.state + ')';
+  else hintEl.textContent = 'A visitor paces the hallway. Walk into a lamp\u2019s light to spot them.';
+}
+
+/* ------------------------------------------------------------------ input */
+const BLOCK = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
+window.addEventListener('keydown', e => {
+  if (BLOCK.has(e.code)) e.preventDefault();
+  if (e.repeat) { keys.add(e.code); return; }
+  keys.add(e.code);
+  if (e.code === 'KeyE' && nearDoor) cycleDoor(nearDoor);
+  else if (e.code === 'KeyF') flashOn = !flashOn;
+  else if (e.code === 'KeyM') moodIdx = (moodIdx + 1) % MOODS.length;
+  else if (e.code === 'KeyC') sightMode = sightMode === 'cone' ? 'full360' : 'cone';
+  updateHud();
+});
+window.addEventListener('keyup', e => { keys.delete(e.code); });
+window.addEventListener('blur', () => keys.clear());
+cv.addEventListener('pointerdown', () => cv.focus());
+cv.addEventListener('mousemove', e => { const r = cv.getBoundingClientRect(); mouse.x = e.clientX - r.left; mouse.y = e.clientY - r.top; });
+cv.addEventListener('wheel', e => { e.preventDefault(); userZoom = clamp(userZoom * Math.exp(-e.deltaY * 0.001), 0.5, 2); }, { passive: false });
+window.addEventListener('resize', resize);
+
+/* ------------------------------------------------------------------ boot */
+resize();
+rebuildGeometry();
+lights.forEach(renderStatic);
+mouse.x = W * 0.75; mouse.y = H * 0.5;
+moveCircle(player, 0, 0);
+updateHud();
+requestAnimationFrame(frame);
+})();
+</script>
+
+</body></html>
